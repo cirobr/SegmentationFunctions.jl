@@ -68,7 +68,7 @@ Metrics share the same `logits`, `include_background` and `exclude_voids` option
 
 - Void handling is performed **before** background removal, matching common segmentation practice.
 - All reductions are consistent: `reduction = :none` returns a vector of length `N` (one value per sample).
-- Generalized Dice uses the classic inverse-square volume weighting \(w_c = 1 / (\sum_i t_{c,i})^2\).
+- Generalized Dice uses the classic inverse-square volume weighting $\(w_c = 1 / (\sum_i t_{c,i})^2\)$.
 - The package is intentionally lightweight and depends only on Flux + ImageCore.
 
 ## Credits
