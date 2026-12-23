@@ -17,14 +17,18 @@ using Pkg
 Pkg.add("SegmentationFunctions")
 ```
 
-## Quick example
+## Example
 
 ```julia
-using SegmentationFunctions, Flux
+using SegmentationFunctions
+using Flux
+using Random
 
 # yhat: logits (H, W, C, N), y: one-hot (H, W, C, N)
-loss = cross_entropy_loss(yhat, y; logits=true, include_background=false)
-iou  = per_class_iou(yhat, y; logits=true, reduction=:mean)
+yhat = randn(Float32, (32,32,19,4))  # synthetic data
+y    = rand(0:18, (32,32,4)) # synthetic data
+y_onehot = Flux.onehotbatch(y, 0:18) |> x->permutedims(x,(2,3,1,4))
+loss = cross_entropy_loss(yhat, y_onehot; logits=true, include_background=false)
 ```
 
 ## Losses
@@ -60,7 +64,6 @@ Region-based losses additionally accept `average = :macro` or `:micro`.
 | `f1_score` | Binary F1 / Dice |
 | `iou_score` | Binary IoU / Jaccard |
 | `per_class_iou` | Soft per-class IoU (supports `:mean`, `:sum`, `:none`, `:micro`) |
-| `mean_iou` | Convenience wrapper for `per_class_iou(..., reduction=:mean)` |
 
 Metrics share the same `logits`, `include_background` and `exclude_voids` options as the losses.
 
