@@ -1,4 +1,4 @@
-using SegmentationFunctions; sf=SegmentationFunctions
+using SegmentationFunctions
 using Test
 using Flux
 using Random
