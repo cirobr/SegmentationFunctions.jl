@@ -1,6 +1,6 @@
 name = "SegmentationFunctions"
 uuid = "20162531-d271-4b57-a575-2db58a2f5f0f"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["Ciro B Rosa <ciro.rosa@alumni.usp.br>"]
 
 [deps]

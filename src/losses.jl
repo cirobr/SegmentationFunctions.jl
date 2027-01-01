@@ -121,13 +121,15 @@ channel (if excluded) is dropped afterwards.
 # Arguments
 - `yhat`: Predictions (logits or probabilities), shape `(H, W, C, N)`.
 - `y_onehot`: One-hot ground truth, same shape.
-- `logits`: Applies `softmax` on channel dimension if `true` (default).
+- `logits`: Applies `logsoftmax` on channel dimension if `true` (default).
 - `include_background`: Whether to include the first class (background). Default `true`.
+  When `false`, the background channel is dropped after `logsoftmax` and
+  background pixels are excluded from the reduction.
 - `exclude_voids`: Whether to exclude void pixels (all-zero one-hot) from the loss. Default `true`.
 - `reduction`: `:mean` (default), `:sum`, or `:none`.
 - `weights`: Per-class weights. Length must equal the number of active classes:
   `C` if `include_background=true`, `C-1` otherwise (background channel omitted).
-- `eps`: Small value to avoid division by zero. Default is `eps(eltype(yhat))`.
+- `eps`: Small value used when `logits=false` to avoid `log(0)`. Default is `eps(eltype(yhat))`.
 
 # Returns
 Scalar loss (or vector of length `N` if `reduction = :none`).
@@ -153,20 +155,32 @@ function cross_entropy_loss(
 
     # 1. Void mask on the original tensor
     valid_pixels = _valid_pixel_mask(y_onehot; exclude_voids=exclude_voids)
+
+    # Background pixels have no remaining class after the channel is dropped
+    if !include_background
+        size(y_onehot, 3) > 1 ||
+            throw(ArgumentError(
+                "Cannot exclude background: only one class available"
+            ))
+        foreground = dropdims(
+            sum(@view(y_onehot[:, :, 2:end, :]); dims=3) .> 0;
+            dims=3,
+        )
+        valid_pixels = valid_pixels === nothing ? foreground : (valid_pixels .& foreground)
+    end
+
     mask = valid_pixels === nothing ? nothing :
         reshape(valid_pixels, size(y_onehot, 1), size(y_onehot, 2), 1, size(y_onehot, 4))
 
-    # 2. Probabilities, then active-class view
+    # 2. Log-probabilities over all classes, then active-class view
     if logits
         log_probs = logsoftmax(yhat; dims=3)
-        probs     = exp.(log_probs)          # only needed if you later use probs
     else
-        probs     = clamp01.(yhat)
+        log_probs = log.(max.(clamp01.(yhat), eps))
     end
 
-    probs  = _active_class_view(probs;  include_background=include_background)
-    target = _active_class_view(y_onehot; include_background=include_background)
     log_probs = _active_class_view(log_probs; include_background=include_background)
+    target    = _active_class_view(y_onehot; include_background=include_background)
 
     # 3. Class weights
     if weights !== nothing
@@ -179,14 +193,12 @@ function cross_entropy_loss(
         target = target .* w
     end
 
-    # 4. Apply validity mask
+    # 4. Apply validity mask to the target only
     if mask !== nothing
-        probs  = probs  .* mask
         target = target .* mask
     end
 
     # 5. Per-pixel cross-entropy
-    log_probs = log.(clamp.(probs, eps, one(eps)))
     per_pixel = -sum(target .* log_probs; dims=3)   # (H, W, 1, N)
 
     # 6. Reduction
@@ -227,14 +239,16 @@ channel (if excluded) is dropped afterwards.
 # Arguments
 - `yhat`: Predictions (logits or probabilities), shape `(H, W, C, N)`.
 - `y_onehot`: One-hot ground truth, same shape.
-- `logits`: Applies `softmax` on channel dimension if `true` (default).
+- `logits`: Applies `logsoftmax` on channel dimension if `true` (default).
 - `include_background`: Whether to include the first class (background). Default `true`.
+  When `false`, the background channel is dropped after `logsoftmax` and
+  background pixels are excluded from the reduction.
 - `exclude_voids`: Whether to exclude void pixels (all-zero one-hot). Default `true`.
 - `gamma`: Focusing parameter. Default `2`.
 - `reduction`: `:mean` (default), `:sum`, or `:none`.
 - `weights`: Per-class weights. Length must equal the number of active classes:
   `C` if `include_background=true`, `C-1` otherwise (background channel omitted).
-- `eps`: Small value for numerical stability. Default is `eps(eltype(yhat))`.
+- `eps`: Small value used when `logits=false` to avoid `log(0)`. Default is `eps(eltype(yhat))`.
 
 # Returns
 Scalar loss (or vector of length `N` if `reduction = :none`).
@@ -259,24 +273,42 @@ function focal_loss(
     reduction in (:none, :mean, :sum) ||
         throw(ArgumentError("reduction must be :none, :mean or :sum"))
 
+    γ = ofeltype(yhat, gamma)
+
     # 1. Void mask on the original tensor
     valid_pixels = _valid_pixel_mask(y_onehot; exclude_voids=exclude_voids)
+
+    # Background pixels have no remaining class after the channel is dropped
+    if !include_background
+        size(y_onehot, 3) > 1 ||
+            throw(ArgumentError(
+                "Cannot exclude background: only one class available"
+            ))
+        foreground = dropdims(
+            sum(@view(y_onehot[:, :, 2:end, :]); dims=3) .> 0;
+            dims=3,
+        )
+        valid_pixels = valid_pixels === nothing ? foreground : (valid_pixels .& foreground)
+    end
+
     mask = valid_pixels === nothing ? nothing :
         reshape(valid_pixels, size(y_onehot, 1), size(y_onehot, 2), 1, size(y_onehot, 4))
 
-    # 2. Probabilities, then active-class view
+    # 2. Probabilities and log-probabilities over all classes, then active-class view
     if logits
         log_probs = logsoftmax(yhat; dims=3)
         probs     = exp.(log_probs)
     else
         probs     = clamp01.(yhat)
+        log_probs = log.(max.(probs, eps))
     end
 
     probs     = _active_class_view(probs;     include_background=include_background)
     target    = _active_class_view(y_onehot;  include_background=include_background)
     log_probs = _active_class_view(log_probs; include_background=include_background)
 
-    # 3. Class weights
+    # 3. p_t from the unweighted target, then optional class weights
+    pt = sum(probs .* target; dims=3)               # (H, W, 1, N)
     if weights !== nothing
         n_active = size(target, 3)
         length(weights) == n_active ||
@@ -287,18 +319,15 @@ function focal_loss(
         target = target .* w
     end
 
-    # 4. Apply validity mask
+    # 4. Apply validity mask to the target only
     if mask !== nothing
-        probs  = probs  .* mask
         target = target .* mask
     end
 
     # 5. Focal modulation of cross-entropy
     #    p_t = probability of the ground-truth class
     #    FL  = -α_t * (1 - p_t)^γ * log(p_t)
-    log_probs = log.(clamp.(probs, eps, one(eps)))
-    pt        = sum(probs .* target; dims=3)               # (H, W, 1, N)
-    modulator = (1 .- pt).^gamma
+    modulator = (1 .- pt).^γ
     per_pixel = -sum(modulator .* target .* log_probs; dims=3)
 
     # 6. Reduction
@@ -488,7 +517,8 @@ function tversky_loss(
         throw(ArgumentError("weights are only meaningful when average = :macro"))
     end
 
-    alpha = 1 - beta
+    β = ofeltype(yhat, beta)
+    α = 1 - β
 
     # 1. Void mask on the original tensor
     valid_pixels = _valid_pixel_mask(y_onehot; exclude_voids=exclude_voids)
@@ -512,14 +542,14 @@ function tversky_loss(
         tp = sum(probs .* target; dims=(1, 2, 3))
         fp = sum(probs .* (1 .- target); dims=(1, 2, 3))
         fn = sum((1 .- probs) .* target; dims=(1, 2, 3))
-        avg_per_sample = vec(tp ./ (tp .+ alpha .* fp .+ beta .* fn .+ eps))
+        avg_per_sample = vec(tp ./ (tp .+ α .* fp .+ β .* fn .+ eps))
 
     else  # :macro
         tp = sum(probs .* target; dims=(1, 2))
         fp = sum(probs .* (1 .- target); dims=(1, 2))
         fn = sum((1 .- probs) .* target; dims=(1, 2))
 
-        tversky_per_class = tp ./ (tp .+ alpha .* fp .+ beta .* fn .+ eps)
+        tversky_per_class = tp ./ (tp .+ α .* fp .+ β .* fn .+ eps)
         tversky_per_class = dropdims(tversky_per_class; dims=(1, 2))
         n_active = size(tversky_per_class, 1)
 
@@ -705,7 +735,9 @@ function dice_focal_loss(
         eps=eps,
     )
 
-    return dice_weight .* d .+ focal_weight .* f
+    dw = ofeltype(yhat, dice_weight)
+    fw = ofeltype(yhat, focal_weight)
+    return dw .* d .+ fw .* f
 end
 
 const dfl = dice_focal_loss
@@ -777,7 +809,9 @@ function generalized_dice_focal_loss(
         eps=eps,
     )
 
-    return gdl_weight .* g .+ focal_weight .* f
+    gw = ofeltype(yhat, gdl_weight)
+    fw = ofeltype(yhat, focal_weight)
+    return gw .* g .+ fw .* f
 end
 
 const gdfl = generalized_dice_focal_loss
